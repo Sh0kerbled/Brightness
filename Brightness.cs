@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 class Display
 {
@@ -268,40 +270,316 @@ class Dimmer : Form
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
 }
 
+// Цвета панелей Windows: тема панели задач и системный акцент. Перечитываются при каждом открытии.
+static class Theme
+{
+    public static Color Back, Text, Muted, Track, Thumb, Border, Hover, Accent, Error;
+    public static readonly float Scale;
+
+    static Theme()
+    {
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) Scale = g.DpiX / 96;
+        Load();
+    }
+
+    public static int Px(int value) { return (int)Math.Round(value * Scale); }
+
+    public static void Load()
+    {
+        if (SystemInformation.HighContrast)
+        {
+            Back = Thumb = SystemColors.Window;
+            Text = Muted = Track = Border = Error = SystemColors.WindowText;
+            Hover = Accent = SystemColors.Highlight;
+            return;
+        }
+        const string windows = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\";
+        bool light = Equals(Registry.GetValue(windows + @"Themes\Personalize", "SystemUsesLightTheme", 0), 1);
+        Back   = light ? Color.FromArgb(249, 249, 249) : Color.FromArgb(44, 44, 44);
+        Text   = light ? Color.FromArgb(27, 27, 27)    : Color.White;
+        Muted  = light ? Color.FromArgb(95, 95, 95)    : Color.FromArgb(200, 200, 200);
+        Track  = light ? Color.FromArgb(134, 134, 134) : Color.FromArgb(154, 154, 154);
+        Thumb  = light ? Color.White                   : Color.FromArgb(69, 69, 69);
+        Border = light ? Color.FromArgb(213, 213, 213) : Color.FromArgb(70, 70, 70);
+        Hover  = light ? Color.FromArgb(234, 234, 234) : Color.FromArgb(61, 61, 61);
+        Error  = light ? Color.FromArgb(196, 43, 28)   : Color.FromArgb(255, 153, 164);
+
+        // Палитра акцента: 8 цветов RGBA от светлого к тёмному. Берём те же оттенки, что и сама Windows.
+        var palette = Registry.GetValue(windows + @"Explorer\Accent", "AccentPalette", null) as byte[];
+        int i = light ? 16 : 4;
+        Accent = palette != null && palette.Length >= 32 ? Color.FromArgb(palette[i], palette[i + 1], palette[i + 2])
+               : light ? Color.FromArgb(0, 103, 192) : Color.FromArgb(76, 194, 255);
+    }
+
+    // false: Windows 10, скруглений нет
+    public static bool RoundCorners(IntPtr window)
+    {
+        int round = 2 /* DWMWCP_ROUND */, border = ColorTranslator.ToWin32(Border);
+        if (DwmSetWindowAttribute(window, 33 /* WINDOW_CORNER_PREFERENCE */, ref round, 4) != 0) return false;
+        DwmSetWindowAttribute(window, 34 /* BORDER_COLOR */, ref border, 4);
+        return true;
+    }
+
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+}
+
+class MenuColors : ProfessionalColorTable
+{
+    public override Color ToolStripDropDownBackground { get { return Theme.Back; } }
+    public override Color MenuBorder { get { return Theme.Border; } }
+    public override Color MenuItemBorder { get { return Theme.Hover; } }
+    public override Color MenuItemSelected { get { return Theme.Hover; } }
+    public override Color MenuItemSelectedGradientBegin { get { return Theme.Hover; } }
+    public override Color MenuItemSelectedGradientEnd { get { return Theme.Hover; } }
+}
+
+// Один монитор: значок, название, процент и ползунок.
+// Справа от нуля (0…100) подсветка, слева (ниже нуля) затемнение.
+class MonitorRow : Control
+{
+    public event Action Changed = delegate { };
+
+    readonly int minimum;
+    readonly Font big = new Font("Segoe UI Semibold", 14), small = new Font("Segoe UI", 9);
+    int value, wheel;
+    bool hover, dragging, failed;
+
+    public MonitorRow(string name, int minimum, int value)
+    {
+        this.minimum = minimum;
+        this.value = value;
+        Text = AccessibleName = name;
+        Size = new Size(Theme.Px(320), Theme.Px(84));
+        BackColor = Theme.Back;
+        Margin = new Padding(0);
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable, true);
+    }
+
+    public int Value
+    {
+        get { return value; }
+        set
+        {
+            value = Math.Max(minimum, Math.Min(100, value));
+            if (value == this.value) return;
+            this.value = value;
+            failed = false;
+            Invalidate();
+            AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+            Changed();
+        }
+    }
+
+    public string ValueText { get { return (value < 0 ? "\u2212" : "") + Math.Abs(value) + "%"; } }
+    public bool Failed { set { failed = value; Invalidate(); } }
+
+    float Left0 { get { return 10 * Theme.Scale; } }             // запас на радиус ручки
+    float Right0 { get { return Width - 10 * Theme.Scale; } }
+
+    public static int ValueAt(float x, float left, float right, int minimum)
+    {
+        int v = (int)Math.Round(minimum + (x - left) / (right - left) * (100 - minimum));
+        if (minimum < 0 && Math.Abs(v) <= 2) return 0;            // «прилипает» к границе подсветки и затемнения
+        return Math.Max(minimum, Math.Min(100, v));
+    }
+
+    float XOf(int v) { return Left0 + (Right0 - Left0) * (v - minimum) / (100 - minimum); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        float s = Theme.Scale;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        DrawIcon(g, new RectangleF(1 * s, 6 * s, 18 * s, 18 * s));
+        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+        int header = Theme.Px(30), valueWidth = Theme.Px(76), nameLeft = Theme.Px(28);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(nameLeft, 0, Width - nameLeft - valueWidth, header), Theme.Text, flags | TextFormatFlags.EndEllipsis);
+        TextRenderer.DrawText(g, ValueText, big, new Rectangle(Width - valueWidth, 0, valueWidth, header), Theme.Text, flags | TextFormatFlags.Right);
+
+        float y = 46 * s, zero = XOf(0), x = XOf(value);
+        Line(g, Theme.Track, Left0, Right0, y);
+        Line(g, Theme.Accent, Math.Min(zero, x), Math.Max(zero, x), y);
+        if (minimum < 0)
+            using (var pen = new Pen(Theme.Track, 2 * s)) g.DrawLine(pen, zero, y - 7 * s, zero, y + 7 * s);
+
+        Circle(g, Theme.Border, x, y, 10 * s);
+        Circle(g, Theme.Thumb, x, y, 9 * s);
+        Circle(g, Theme.Accent, x, y, (dragging ? 4.5f : hover ? 6.5f : 5.5f) * s);
+
+        var legend = new Rectangle(Theme.Px(2), Theme.Px(62), Width - Theme.Px(4), Theme.Px(18));
+        if (failed)
+            TextRenderer.DrawText(g, "Монитор не ответил", small, legend, Theme.Error, flags);
+        else if (minimum < 0)
+        {
+            TextRenderer.DrawText(g, "Затемнение", small, legend, value < 0 ? Theme.Text : Theme.Muted, flags);
+            TextRenderer.DrawText(g, "Подсветка", small, legend, value < 0 ? Theme.Muted : Theme.Text, flags | TextFormatFlags.Right);
+        }
+
+        if (Focused && ShowFocusCues)
+            using (var pen = new Pen(Theme.Text, 2 * s)) g.DrawEllipse(pen, x - 12 * s, y - 12 * s, 24 * s, 24 * s);
+    }
+
+    static void Line(Graphics g, Color color, float x1, float x2, float y)
+    {
+        if (x2 - x1 < 0.5f) return;
+        using (var pen = new Pen(color, 4 * Theme.Scale) { StartCap = LineCap.Round, EndCap = LineCap.Round }) g.DrawLine(pen, x1, y, x2, y);
+    }
+
+    static void Circle(Graphics g, Color color, float x, float y, float r)
+    {
+        using (var brush = new SolidBrush(color)) g.FillEllipse(brush, x - r, y - r, 2 * r, 2 * r);
+    }
+
+    // Солнце, а при затемнении месяц.
+    void DrawIcon(Graphics g, RectangleF box)
+    {
+        float cx = box.X + box.Width / 2, cy = box.Y + box.Height / 2, r = box.Width / 2;
+        if (value < 0)
+        {
+            Circle(g, Theme.Text, cx, cy, r * 0.85f);
+            Circle(g, Theme.Back, cx + r * 0.45f, cy - r * 0.35f, r * 0.7f);
+            return;
+        }
+        Circle(g, Theme.Text, cx, cy, r * 0.45f);
+        using (var pen = new Pen(Theme.Text, r * 0.18f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            for (int i = 0; i < 8; i++)
+            {
+                float dx = (float)Math.Cos(i * Math.PI / 4) * r, dy = (float)Math.Sin(i * Math.PI / 4) * r;
+                g.DrawLine(pen, cx + dx * 0.7f, cy + dy * 0.7f, cx + dx * 0.9f, cy + dy * 0.9f);
+            }
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Invalidate(); }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+    protected override void OnChangeUICues(UICuesEventArgs e) { base.OnChangeUICues(e); Invalidate(); }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus();
+        if (e.Button != MouseButtons.Left || e.Y < Theme.Px(30)) return;
+        dragging = true;
+        Invalidate();
+        Value = ValueAt(e.X, Left0, Right0, minimum);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragging) Value = ValueAt(e.X, Left0, Right0, minimum);
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture) { dragging = false; Invalidate(); }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        wheel += e.Delta;                  // щелчок колеса (120) = 5%; тачпад присылает доли щелчка
+        Value += wheel / 24;
+        wheel %= 24;
+    }
+
+    protected override bool IsInputKey(Keys key)
+    {
+        return key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down || base.IsInputKey(key);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        switch (e.KeyCode)
+        {
+            case Keys.Right: case Keys.Up: Value++; break;
+            case Keys.Left: case Keys.Down: Value--; break;
+            case Keys.PageUp: Value += 10; break;
+            case Keys.PageDown: Value -= 10; break;
+            case Keys.Home: Value = minimum; break;
+            case Keys.End: Value = 100; break;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { big.Dispose(); small.Dispose(); }
+        base.Dispose(disposing);
+    }
+
+    protected override AccessibleObject CreateAccessibilityInstance() { return new Accessible(this); }
+
+    // Чтобы экранный диктор видел обычный ползунок со значением.
+    class Accessible : ControlAccessibleObject
+    {
+        readonly MonitorRow row;
+        public Accessible(MonitorRow row) : base(row) { this.row = row; }
+        public override AccessibleRole Role { get { return AccessibleRole.Slider; } }
+        public override string Value { get { return row.ValueText; } set { } }
+    }
+}
+
 class MainForm : Form
 {
     readonly Dictionary<string, Dimmer> dimmers = new Dictionary<string, Dimmer>();
     readonly Func<List<Display>> load;
     readonly TableLayoutPanel rows = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Fill };
     List<Display> displays = new List<Display>();
-    bool loading;
+    bool loading, square;
+    int hiddenAt;
 
     public MainForm(Func<List<Display>> load)
     {
         this.load = load;
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleMode = AutoScaleMode.None;    // размеры считает Theme.Px
         Font = new Font("Segoe UI", 10);
         Text = "Яркость";
-        BackColor = Color.White;
-        FormBorderStyle = FormBorderStyle.FixedToolWindow;
+        BackColor = Theme.Back;
+        FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        Padding = new Padding(12);
+        Padding = new Padding(Theme.Px(18), Theme.Px(14), Theme.Px(18), Theme.Px(12));
         StartPosition = FormStartPosition.Manual;
         Controls.Add(rows);
         Message("Ищу мониторы…");
     }
 
+    // Щелчок по значку при открытом окне сначала прячет окно (оно теряет фокус), и без этой проверки тут же открыл бы его снова.
+    public bool JustHidden { get { return !Visible && unchecked(Environment.TickCount - hiddenAt) < 300; } }
+
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (Visible) { MoveToCorner(); Reload(); }
+        if (!Visible) { hiddenAt = Environment.TickCount; return; }
+        Theme.Load();
+        BackColor = Theme.Back;
+        foreach (Control c in rows.Controls) c.BackColor = Theme.Back;
+        square = !Theme.RoundCorners(Handle);
+        MoveToCorner();
+        Reload();
     }
 
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (square) using (var pen = new Pen(Theme.Border)) e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+    }
+
+    protected override void OnResize(EventArgs e) { base.OnResize(e); Invalidate(); }
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Hide(); }
+
+    protected override bool ProcessDialogKey(Keys key)
+    {
+        if (key != Keys.Escape) return base.ProcessDialogKey(key);
+        Hide();
+        return true;
+    }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
@@ -312,7 +590,7 @@ class MainForm : Form
     void MoveToCorner()
     {
         var area = Screen.PrimaryScreen.WorkingArea;
-        Location = new Point(area.Right - Width - 12, area.Bottom - Height - 12);
+        Location = new Point(area.Right - Width - Theme.Px(12), area.Bottom - Height - Theme.Px(12));
     }
 
     // Перечитываем при каждом открытии: монитор могли подключить, а яркость изменить кнопками.
@@ -336,6 +614,8 @@ class MainForm : Form
         rows.Enabled = true;
         loading = false;
         MoveToCorner();
+        var first = rows.Controls.OfType<MonitorRow>().FirstOrDefault();
+        if (first != null) first.Select();     // колесо и стрелки работают сразу
     }
 
     void Clear()
@@ -343,42 +623,34 @@ class MainForm : Form
         while (rows.Controls.Count > 0) rows.Controls[0].Dispose();
     }
 
-    Label Message(string text)
+    void Message(string text)
     {
-        var label = new Label { Text = text, AutoSize = true, MaximumSize = new Size(LogicalToPixels(300), 0), Margin = new Padding(3, 3, 3, 8) };
-        rows.Controls.Add(label);
-        return label;
+        rows.Controls.Add(new Label
+        {
+            Text = text, AutoSize = true, MaximumSize = new Size(Theme.Px(320), 0),
+            Margin = new Padding(0, Theme.Px(rows.Controls.Count > 0 ? 14 : 4), 0, Theme.Px(8)), ForeColor = Theme.Muted
+        });
     }
-
-    int LogicalToPixels(int value) { using (var g = CreateGraphics()) return (int)(value * g.DpiX / 96); }
 
     void AddRow(Display d)
     {
         if (d.Write == null)
         {
-            Message(d.Name + ": яркость недоступна. Включите DDC/CI в меню самого монитора.").ForeColor = Color.DimGray;
+            Message(d.Name + ": яркость недоступна. Включите DDC/CI в меню самого монитора.");
             return;
         }
         Dimmer dimmer = null;
         if (d.Device != null && !dimmers.TryGetValue(d.Device, out dimmer)) dimmers[d.Device] = dimmer = new Dimmer(d.Device);
 
-        // Правая часть ползунка (0…100) — подсветка, левая (ниже нуля) — затемнение.
-        var slider = new TrackBar
+        var row = new MonitorRow(d.Name, dimmer == null ? 0 : -Dimmer.Max, dimmer != null && dimmer.Percent > 0 ? -dimmer.Percent : d.Percent);
+        if (rows.Controls.Count > 0) row.Margin = new Padding(0, Theme.Px(12), 0, 0);
+        row.Changed += async delegate
         {
-            Minimum = dimmer == null ? 0 : -Dimmer.Max, Maximum = 100,
-            Value = dimmer != null && dimmer.Percent > 0 ? -dimmer.Percent : d.Percent,
-            TickStyle = TickStyle.None, LargeChange = 10,
-            Width = LogicalToPixels(300), AccessibleName = "Яркость: " + d.Name
+            if (dimmer != null) dimmer.Set(Math.Max(0, -row.Value));
+            bool ok = await d.Set(Math.Max(0, row.Value));
+            if (!row.IsDisposed) row.Failed = !ok;
         };
-        Func<string> caption = () => d.Name + ": " + (slider.Value < 0 ? "0%, затемнение " + -slider.Value + "%" : slider.Value + "%");
-        var label = Message(caption());
-        slider.ValueChanged += async delegate
-        {
-            label.Text = caption();
-            if (dimmer != null) dimmer.Set(Math.Max(0, -slider.Value));
-            label.Text = await d.Set(Math.Max(0, slider.Value)) ? caption() : d.Name + ": монитор не ответил";
-        };
-        rows.Controls.Add(slider);
+        rows.Controls.Add(row);
     }
 }
 
@@ -400,12 +672,10 @@ static class Program
 
             var form = new MainForm(Displays.Load);
             Action open = () => { form.Show(); form.Activate(); };
-            var menu = new ContextMenuStrip();
-            menu.Items.Add("Открыть", null, delegate { open(); });
-            menu.Items.Add("Выход", null, delegate { Application.Exit(); });
-            using (var tray = new NotifyIcon { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath), Text = "Яркость", ContextMenuStrip = menu, Visible = true })
+            using (var icon = typeof(Program).Assembly.GetManifestResourceStream("Brightness.ico"))
+            using (var tray = new NotifyIcon { Icon = new Icon(icon, SystemInformation.SmallIconSize), Text = "Яркость", ContextMenuStrip = CreateMenu(open), Visible = true })
             {
-                tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) open(); };
+                tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left && !form.JustHidden) open(); };
                 form.Load += delegate
                 {
                     ThreadPool.RegisterWaitForSingleObject(show, delegate { form.BeginInvoke(open); }, null, -1, false);
@@ -413,5 +683,21 @@ static class Program
                 Application.Run(form);
             }
         }
+    }
+
+    public static ContextMenuStrip CreateMenu(Action open)
+    {
+        var menu = new ContextMenuStrip { ShowImageMargin = false, Font = new Font("Segoe UI", 10), Renderer = new ToolStripProfessionalRenderer(new MenuColors()) { RoundedEdges = false } };
+        menu.Items.Add("Открыть", null, delegate { open(); });
+        menu.Items.Add("Выход", null, delegate { Application.Exit(); });
+        foreach (ToolStripItem item in menu.Items) item.Padding = new Padding(0, Theme.Px(4), 0, Theme.Px(4));
+        menu.Opening += delegate
+        {
+            Theme.Load();
+            menu.BackColor = Theme.Back;
+            foreach (ToolStripItem item in menu.Items) item.ForeColor = Theme.Text;
+            Theme.RoundCorners(menu.Handle);
+        };
+        return menu;
     }
 }
