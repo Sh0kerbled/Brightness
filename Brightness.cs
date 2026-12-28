@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
@@ -275,6 +276,7 @@ static class Theme
 {
     public static Color Back, Text, Muted, Track, Thumb, Border, Hover, Accent, Error;
     public static readonly float Scale;
+    public static bool Animate = true;
 
     static Theme()
     {
@@ -286,6 +288,8 @@ static class Theme
 
     public static void Load()
     {
+        bool on;
+        Animate = !SystemParametersInfo(0x1042 /* GETCLIENTAREAANIMATION */, 0, out on, 0) || on;   // «Эффекты анимации» в параметрах Windows
         if (SystemInformation.HighContrast)
         {
             Back = Thumb = SystemColors.Window;
@@ -320,7 +324,26 @@ static class Theme
         return true;
     }
 
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, out bool value, uint flags);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+}
+
+// Таймер кадров: отдаёт время с прошлого кадра в миллисекундах и работает, только пока есть движение.
+class Frames : System.Windows.Forms.Timer
+{
+    readonly Stopwatch clock = new Stopwatch();
+    readonly Func<float, bool> frame;      // вернуть false, когда движение закончилось
+
+    public Frames(Func<float, bool> frame) { this.frame = frame; Interval = 15; }
+
+    public void Run() { if (!Enabled) { clock.Restart(); Start(); } }
+
+    protected override void OnTick(EventArgs e)
+    {
+        float ms = Math.Min(40, (float)clock.Elapsed.TotalMilliseconds);   // после заминки продолжить, а не прыгнуть
+        clock.Restart();
+        if (!frame(ms)) Stop();
+    }
 }
 
 class MenuColors : ProfessionalColorTable
@@ -344,10 +367,18 @@ class MonitorRow : Control
     int value, wheel;
     bool hover, dragging, failed;
 
+    // То, что нарисовано сейчас; догоняет настоящее состояние.
+    readonly Frames frames;
+    float drawn, dot = 5.5f, night;
+    Point pressed;
+
     public MonitorRow(string name, int minimum, int value)
     {
         this.minimum = minimum;
         this.value = value;
+        drawn = value;
+        night = value < 0 ? 1 : 0;
+        frames = new Frames(Step);
         Text = AccessibleName = name;
         Size = new Size(Theme.Px(320), Theme.Px(84));
         BackColor = Theme.Back;
@@ -364,7 +395,7 @@ class MonitorRow : Control
             if (value == this.value) return;
             this.value = value;
             failed = false;
-            Invalidate();
+            Animate();
             AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
             Changed();
         }
@@ -383,7 +414,31 @@ class MonitorRow : Control
         return Math.Max(minimum, Math.Min(100, v));
     }
 
-    float XOf(int v) { return Left0 + (Right0 - Left0) * (v - minimum) / (100 - minimum); }
+    void Animate()
+    {
+        if (Theme.Animate) frames.Run(); else Step(float.MaxValue);
+        Invalidate();
+    }
+
+    bool Step(float ms)
+    {
+        float k = 1 - (float)Math.Exp(-ms / 45);
+        bool moving = Approach(ref drawn, value, k, 0.2f)
+                    | Approach(ref dot, dragging ? 4.5f : hover ? 6.5f : 5.5f, k, 0.05f)
+                    | Approach(ref night, value < 0 ? 1 : 0, k, 0.01f);
+        Invalidate();
+        return moving;
+    }
+
+    static bool Approach(ref float current, float target, float k, float close)
+    {
+        current += (target - current) * k;
+        if (Math.Abs(target - current) > close) return true;
+        current = target;
+        return false;
+    }
+
+    float XOf(float v) { return Left0 + (Right0 - Left0) * (v - minimum) / (100 - minimum); }
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -397,7 +452,7 @@ class MonitorRow : Control
         TextRenderer.DrawText(g, Text, Font, new Rectangle(nameLeft, 0, Width - nameLeft - valueWidth, header), Theme.Text, flags | TextFormatFlags.EndEllipsis);
         TextRenderer.DrawText(g, ValueText, big, new Rectangle(Width - valueWidth, 0, valueWidth, header), Theme.Text, flags | TextFormatFlags.Right);
 
-        float y = 46 * s, zero = XOf(0), x = XOf(value);
+        float y = 46 * s, zero = XOf(0), x = XOf(drawn);
         Line(g, Theme.Track, Left0, Right0, y);
         Line(g, Theme.Accent, Math.Min(zero, x), Math.Max(zero, x), y);
         if (minimum < 0)
@@ -405,7 +460,7 @@ class MonitorRow : Control
 
         Circle(g, Theme.Border, x, y, 10 * s);
         Circle(g, Theme.Thumb, x, y, 9 * s);
-        Circle(g, Theme.Accent, x, y, (dragging ? 4.5f : hover ? 6.5f : 5.5f) * s);
+        Circle(g, Theme.Accent, x, y, dot * s);
 
         var legend = new Rectangle(Theme.Px(2), Theme.Px(62), Width - Theme.Px(4), Theme.Px(18));
         if (failed)
@@ -431,27 +486,23 @@ class MonitorRow : Control
         using (var brush = new SolidBrush(color)) g.FillEllipse(brush, x - r, y - r, 2 * r, 2 * r);
     }
 
-    // Солнце, а при затемнении месяц.
+    // night: 0 — солнце, 1 — месяц, между ними одно перетекает в другое.
     void DrawIcon(Graphics g, RectangleF box)
     {
-        float cx = box.X + box.Width / 2, cy = box.Y + box.Height / 2, r = box.Width / 2;
-        if (value < 0)
-        {
-            Circle(g, Theme.Text, cx, cy, r * 0.85f);
-            Circle(g, Theme.Back, cx + r * 0.45f, cy - r * 0.35f, r * 0.7f);
-            return;
-        }
-        Circle(g, Theme.Text, cx, cy, r * 0.45f);
-        using (var pen = new Pen(Theme.Text, r * 0.18f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-            for (int i = 0; i < 8; i++)
-            {
-                float dx = (float)Math.Cos(i * Math.PI / 4) * r, dy = (float)Math.Sin(i * Math.PI / 4) * r;
-                g.DrawLine(pen, cx + dx * 0.7f, cy + dy * 0.7f, cx + dx * 0.9f, cy + dy * 0.9f);
-            }
+        float cx = box.X + box.Width / 2, cy = box.Y + box.Height / 2, r = box.Width / 2, day = 1 - night;
+        if (day > 0)
+            using (var pen = new Pen(Theme.Text, r * 0.18f * day) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                for (int i = 0; i < 8; i++)
+                {
+                    float dx = (float)Math.Cos(i * Math.PI / 4) * r, dy = (float)Math.Sin(i * Math.PI / 4) * r;
+                    g.DrawLine(pen, cx + dx * 0.7f, cy + dy * 0.7f, cx + dx * (0.7f + 0.2f * day), cy + dy * (0.7f + 0.2f * day));
+                }
+        Circle(g, Theme.Text, cx, cy, r * (0.45f + 0.4f * night));
+        if (night > 0) Circle(g, Theme.Back, cx + r * (0.45f + 0.5f * day), cy - r * (0.35f + 0.5f * day), r * 0.7f * night);
     }
 
-    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Invalidate(); }
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Animate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Animate(); }
     protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
     protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
     protected override void OnChangeUICues(UICuesEventArgs e) { base.OnChangeUICues(e); Invalidate(); }
@@ -462,20 +513,24 @@ class MonitorRow : Control
         Focus();
         if (e.Button != MouseButtons.Left || e.Y < Theme.Px(30)) return;
         dragging = true;
-        Invalidate();
+        pressed = e.Location;
+        Animate();
         Value = ValueAt(e.X, Left0, Right0, minimum);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (dragging) Value = ValueAt(e.X, Left0, Right0, minimum);
+        if (!dragging || e.Location == pressed) return;   // Windows присылает движение и без движения, сразу после нажатия
+        pressed = new Point(-1, -1);
+        Value = ValueAt(e.X, Left0, Right0, minimum);
+        drawn = value;                     // при перетаскивании ручка идёт за мышью без задержки
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
-        if (!Capture) { dragging = false; Invalidate(); }
+        if (!Capture) { dragging = false; Animate(); }
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
@@ -507,7 +562,7 @@ class MonitorRow : Control
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { big.Dispose(); small.Dispose(); }
+        if (disposing) { frames.Dispose(); big.Dispose(); small.Dispose(); }
         base.Dispose(disposing);
     }
 
@@ -529,12 +584,16 @@ class MainForm : Form
     readonly Func<List<Display>> load;
     readonly TableLayoutPanel rows = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Fill };
     List<Display> displays = new List<Display>();
-    bool loading, square;
+    readonly Frames frames;
+    bool loading, square, open;
+    float shown;                           // 0 — скрыто, 1 — открыто
     int hiddenAt;
 
     public MainForm(Func<List<Display>> load)
     {
         this.load = load;
+        frames = new Frames(Step);
+        Opacity = 0;
         AutoScaleMode = AutoScaleMode.None;    // размеры считает Theme.Px
         Font = new Font("Segoe UI", 10);
         Text = "Яркость";
@@ -551,19 +610,48 @@ class MainForm : Form
     }
 
     // Щелчок по значку при открытом окне сначала прячет окно (оно теряет фокус), и без этой проверки тут же открыл бы его снова.
-    public bool JustHidden { get { return !Visible && unchecked(Environment.TickCount - hiddenAt) < 300; } }
+    public bool JustHidden { get { return !open && unchecked(Environment.TickCount - hiddenAt) < 300; } }
 
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible) { hiddenAt = Environment.TickCount; return; }
+        if (!Visible) return;
         Theme.Load();
         BackColor = Theme.Back;
         foreach (Control c in rows.Controls) c.BackColor = Theme.Back;
         square = !Theme.RoundCorners(Handle);
-        MoveToCorner();
+        Open();
         Reload();
     }
+
+    public void Open()
+    {
+        open = true;
+        Show();
+        Activate();
+        frames.Run();
+    }
+
+    void Collapse()
+    {
+        if (!open) return;
+        open = false;
+        hiddenAt = Environment.TickCount;
+        frames.Run();
+    }
+
+    // Появляется за 200 мс с торможением, исчезает быстрее, за 120 мс, с разгоном.
+    bool Step(float ms)
+    {
+        float step = Theme.Animate ? ms / (open ? 200 : 120) : 1;
+        shown = Math.Max(0, Math.Min(1, shown + (open ? step : -step)));
+        MoveToCorner();
+        Opacity = Ease(shown);
+        if (!open && shown == 0) Hide();
+        return open ? shown < 1 : shown > 0;
+    }
+
+    static float Ease(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -572,25 +660,25 @@ class MainForm : Form
     }
 
     protected override void OnResize(EventArgs e) { base.OnResize(e); Invalidate(); }
-    protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Hide(); }
+    protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Collapse(); }
 
     protected override bool ProcessDialogKey(Keys key)
     {
         if (key != Keys.Escape) return base.ProcessDialogKey(key);
-        Hide();
+        Collapse();
         return true;
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
-        if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
+        if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Collapse(); }
     }
 
     void MoveToCorner()
     {
         var area = Screen.PrimaryScreen.WorkingArea;
-        Location = new Point(area.Right - Width - Theme.Px(12), area.Bottom - Height - Theme.Px(12));
+        Location = new Point(area.Right - Width - Theme.Px(12), area.Bottom - Height - Theme.Px(12) + (int)Math.Round(Theme.Px(24) * (1 - Ease(shown))));
     }
 
     // Перечитываем при каждом открытии: монитор могли подключить, а яркость изменить кнопками.
@@ -671,7 +759,7 @@ static class Program
             Application.SetCompatibleTextRenderingDefault(false);
 
             var form = new MainForm(Displays.Load);
-            Action open = () => { form.Show(); form.Activate(); };
+            Action open = form.Open;
             using (var icon = typeof(Program).Assembly.GetManifestResourceStream("Brightness.ico"))
             using (var tray = new NotifyIcon { Icon = new Icon(icon, SystemInformation.SmallIconSize), Text = "Яркость", ContextMenuStrip = CreateMenu(open), Visible = true })
             {
