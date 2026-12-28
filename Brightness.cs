@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -271,16 +273,44 @@ class Dimmer : Form
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
 }
 
-// Цвета панелей Windows: тема панели задач и системный акцент. Перечитываются при каждом открытии.
+class Palette
+{
+    public string Name;
+    public Color OnDark, OnLight;          // акцент для тёмной и светлой темы
+}
+
+// Цвета панелей Windows: тема панели задач и акцент, системный или выбранный. Перечитываются при каждом открытии.
 static class Theme
 {
-    public static Color Back, Text, Muted, Track, Thumb, Border, Hover, Accent, Error;
+    public static Color Back, Text, Muted, Track, Thumb, Border, Hover, Accent, SystemAccent, Error;
     public static readonly float Scale;
-    public static bool Animate = true;
+    public static bool Animate = true, Light;
+
+    public static readonly Palette[] Palettes =
+    {
+        new Palette { Name = "Как в Windows" },
+        new Palette { Name = "Янтарь",  OnDark = Color.FromArgb(255, 184, 77),  OnLight = Color.FromArgb(148, 75, 0) },
+        new Palette { Name = "Коралл",  OnDark = Color.FromArgb(255, 152, 136), OnLight = Color.FromArgb(178, 52, 36) },
+        new Palette { Name = "Роза",    OnDark = Color.FromArgb(255, 145, 200), OnLight = Color.FromArgb(170, 40, 110) },
+        new Palette { Name = "Лаванда", OnDark = Color.FromArgb(190, 170, 255), OnLight = Color.FromArgb(100, 72, 190) },
+        new Palette { Name = "Мята",    OnDark = Color.FromArgb(105, 225, 185), OnLight = Color.FromArgb(0, 105, 78) },
+        new Palette { Name = "Океан",   OnDark = Color.FromArgb(95, 205, 255),  OnLight = Color.FromArgb(0, 95, 150) },
+    };
+
+    // Выбор пользователя, хранится в реестре.
+    const string settings = @"HKEY_CURRENT_USER\Software\Brightness";
+    static int color;
+    static bool glass;
+
+    public static int ColorIndex { get { return color; } set { color = value; Registry.SetValue(settings, "Color", value); } }
+    public static bool Glass { get { return glass && !SystemInformation.HighContrast; } set { glass = value; Registry.SetValue(settings, "Glass", value ? 1 : 0); } }
 
     static Theme()
     {
         using (var g = Graphics.FromHwnd(IntPtr.Zero)) Scale = g.DpiX / 96;
+        color = Registry.GetValue(settings, "Color", 0) as int? ?? 0;
+        if (color < 0 || color >= Palettes.Length) color = 0;
+        glass = Equals(Registry.GetValue(settings, "Glass", 0), 1);
         Load();
     }
 
@@ -294,11 +324,11 @@ static class Theme
         {
             Back = Thumb = SystemColors.Window;
             Text = Muted = Track = Border = Error = SystemColors.WindowText;
-            Hover = Accent = SystemColors.Highlight;
+            Hover = Accent = SystemAccent = SystemColors.Highlight;
             return;
         }
         const string windows = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\";
-        bool light = Equals(Registry.GetValue(windows + @"Themes\Personalize", "SystemUsesLightTheme", 0), 1);
+        bool light = Light = Equals(Registry.GetValue(windows + @"Themes\Personalize", "SystemUsesLightTheme", 0), 1);
         Back   = light ? Color.FromArgb(249, 249, 249) : Color.FromArgb(44, 44, 44);
         Text   = light ? Color.FromArgb(27, 27, 27)    : Color.White;
         Muted  = light ? Color.FromArgb(95, 95, 95)    : Color.FromArgb(200, 200, 200);
@@ -311,15 +341,34 @@ static class Theme
         // Палитра акцента: 8 цветов RGBA от светлого к тёмному. Берём те же оттенки, что и сама Windows.
         var palette = Registry.GetValue(windows + @"Explorer\Accent", "AccentPalette", null) as byte[];
         int i = light ? 16 : 4;
-        Accent = palette != null && palette.Length >= 32 ? Color.FromArgb(palette[i], palette[i + 1], palette[i + 2])
+        Accent = SystemAccent = palette != null && palette.Length >= 32 ? Color.FromArgb(palette[i], palette[i + 1], palette[i + 2])
                : light ? Color.FromArgb(0, 103, 192) : Color.FromArgb(76, 194, 255);
+        if (color > 0)
+        {
+            Accent = AccentOf(Palettes[color]);
+            Back = Mix(Back, Accent, 0.09f);
+            Hover = Mix(Hover, Accent, 0.09f);
+            Border = Mix(Border, Accent, 0.15f);
+        }
+        if (Glass)                             // фон стекла пестрее, поэтому второстепенное контрастнее
+        {
+            Muted = light ? Color.FromArgb(66, 66, 66) : Color.FromArgb(218, 218, 218);
+            Track = light ? Color.FromArgb(100, 100, 100) : Color.FromArgb(182, 182, 182);
+        }
+    }
+
+    public static Color AccentOf(Palette p) { return Light ? p.OnLight : p.OnDark; }
+
+    static Color Mix(Color a, Color b, float k)
+    {
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * k), (int)(a.G + (b.G - a.G) * k), (int)(a.B + (b.B - a.B) * k));
     }
 
     // false: Windows 10, скруглений нет
-    public static bool RoundCorners(IntPtr window)
+    public static bool RoundCorners(IntPtr window, bool on = true)
     {
-        int round = 2 /* DWMWCP_ROUND */, border = ColorTranslator.ToWin32(Border);
-        if (DwmSetWindowAttribute(window, 33 /* WINDOW_CORNER_PREFERENCE */, ref round, 4) != 0) return false;
+        int corners = on ? 2 /* ROUND */ : 1 /* DONOTROUND */, border = on ? ColorTranslator.ToWin32(Border) : -2 /* COLOR_NONE */;
+        if (DwmSetWindowAttribute(window, 33 /* WINDOW_CORNER_PREFERENCE */, ref corners, 4) != 0) return false;
         DwmSetWindowAttribute(window, 34 /* BORDER_COLOR */, ref border, 4);
         return true;
     }
@@ -349,11 +398,223 @@ class Frames : System.Windows.Forms.Timer
 class MenuColors : ProfessionalColorTable
 {
     public override Color ToolStripDropDownBackground { get { return Theme.Back; } }
+    public override Color ImageMarginGradientBegin { get { return Theme.Back; } }
+    public override Color ImageMarginGradientMiddle { get { return Theme.Back; } }
+    public override Color ImageMarginGradientEnd { get { return Theme.Back; } }
     public override Color MenuBorder { get { return Theme.Border; } }
     public override Color MenuItemBorder { get { return Theme.Hover; } }
     public override Color MenuItemSelected { get { return Theme.Hover; } }
     public override Color MenuItemSelectedGradientBegin { get { return Theme.Hover; } }
     public override Color MenuItemSelectedGradientEnd { get { return Theme.Hover; } }
+}
+
+class MenuRenderer : ToolStripProfessionalRenderer
+{
+    public MenuRenderer() : base(new MenuColors()) { RoundedEdges = false; }
+
+    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = Theme.Text; base.OnRenderArrow(e); }
+
+    // Стандартная галочка чёрная и на тёмном меню не видна. У цветов вместо галочки кольцо вокруг кружка.
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        var box = e.ImageRectangle;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(Theme.Text, 1.6f * Theme.Scale))
+            if (e.Item.Image != null) e.Graphics.DrawEllipse(pen, box.X + 1, box.Y + 1, box.Width - 3, box.Height - 3);
+            else e.Graphics.DrawLines(pen, new[]
+            {
+                new PointF(box.X + box.Width * 0.2f, box.Y + box.Height * 0.55f),
+                new PointF(box.X + box.Width * 0.42f, box.Y + box.Height * 0.75f),
+                new PointF(box.X + box.Width * 0.82f, box.Y + box.Height * 0.28f)
+            });
+    }
+}
+
+// «Жидкое стекло»: размывает картинку под окном, у краёв преломляет её, как линза, и кладёт блик по кромке.
+// Углы за пределами скругления — просто пиксели экрана, поэтому окно выглядит прозрачным и сглаженным.
+class Glass
+{
+    public Bitmap Image;
+
+    Size size;                                 // для какого окна посчитана геометрия
+    int pad, stride;
+    int[] red, green, blue, straight;          // откуда брать пиксель: преломлённо (по каналам, с радужной каймой) и напрямую
+    float[] cover, edge, rim;                  // внутри ли стекла; близость к краю 0…1; яркость блика
+    int[] last;
+    Color tint;
+
+    // Возвращает false, если под окном ничего не изменилось.
+    public bool Capture(Rectangle window)
+    {
+        Prepare(window.Size);
+        var area = Rectangle.Inflate(window, pad, pad);
+        var pixels = new int[area.Width * area.Height];
+        using (var shot = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb))
+        {
+            try { using (var g = Graphics.FromImage(shot)) g.CopyFromScreen(area.Location, Point.Empty, area.Size); }
+            catch (Win32Exception) { return false; }   // экран заблокирован или открыт запрос UAC
+            var data = shot.LockBits(new Rectangle(Point.Empty, area.Size), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+            shot.UnlockBits(data);
+        }
+        Extend(pixels, area, SystemInformation.VirtualScreen);
+        if (last != null && tint == Theme.Back && Same(pixels, last)) return false;
+        Render(pixels);
+        return true;
+    }
+
+    static bool Same(int[] a, int[] b)
+    {
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    // За краем экрана снимок чёрный: продолжаем туда крайние пиксели.
+    static void Extend(int[] p, Rectangle area, Rectangle screen)
+    {
+        if (screen.Contains(area) || !screen.IntersectsWith(area)) return;
+        for (int y = 0; y < area.Height; y++)
+            for (int x = 0; x < area.Width; x++)
+            {
+                int sx = Math.Max(screen.Left, Math.Min(screen.Right - 1, area.X + x)) - area.X;
+                int sy = Math.Max(screen.Top, Math.Min(screen.Bottom - 1, area.Y + y)) - area.Y;
+                if (sx != x || sy != y) p[y * area.Width + x] = p[sy * area.Width + sx];
+            }
+    }
+
+    public void Prepare(Size window)
+    {
+        if (window == size) return;
+        size = window;
+        last = null;
+        if (Image != null) Image.Dispose();
+        Image = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppRgb);
+
+        pad = Theme.Px(24);
+        stride = size.Width + 2 * pad;
+        int n = size.Width * size.Height;
+        red = new int[n]; green = new int[n]; blue = new int[n]; straight = new int[n];
+        cover = new float[n]; edge = new float[n]; rim = new float[n];
+        float s = Theme.Scale, radius = Math.Min(24 * s, Math.Min(size.Width, size.Height) / 2f), bezel = 16 * s, bend = 26 * s;
+
+        for (int y = 0, i = 0; y < size.Height; y++)
+            for (int x = 0; x < size.Width; x++, i++)
+            {
+                // расстояние до края скруглённого прямоугольника (внутри отрицательное) и направление к нему
+                float px = x + 0.5f - size.Width / 2f, py = y + 0.5f - size.Height / 2f;
+                float qx = Math.Abs(px) - size.Width / 2f + radius, qy = Math.Abs(py) - size.Height / 2f + radius, nx, ny, distance;
+                if (qx > 0 && qy > 0)
+                {
+                    float length = (float)Math.Sqrt(qx * qx + qy * qy);
+                    nx = qx / length; ny = qy / length; distance = length - radius;
+                }
+                else { nx = qx > qy ? 1 : 0; ny = 1 - nx; distance = Math.Max(qx, qy) - radius; }
+                nx *= Math.Sign(px); ny *= Math.Sign(py);
+
+                cover[i] = Clamp(0.5f - distance);
+                float t = Clamp(1 + distance / bezel);
+                edge[i] = t * t;
+                float shift = bend * t * t * t;
+                straight[i] = At(x, y);
+                red[i] = At(x - nx * shift * 0.85f, y - ny * shift * 0.85f);
+                green[i] = At(x - nx * shift, y - ny * shift);
+                blue[i] = At(x - nx * shift * 1.15f, y - ny * shift * 1.15f);
+
+                // свет сверху слева, поэтому ярче всего левый верхний и, на просвет, правый нижний край
+                float facing = Math.Abs(nx * 0.6f + ny * 0.8f), line = Clamp(1 - Math.Abs(distance + 1.1f * s) / (1.1f * s));
+                rim[i] = line * (0.18f + 0.6f * facing * facing) + 0.10f * t * t * t * facing;
+            }
+    }
+
+    int At(float x, float y)
+    {
+        int ix = Math.Max(0, Math.Min(size.Width - 1, (int)Math.Round(x))), iy = Math.Max(0, Math.Min(size.Height - 1, (int)Math.Round(y)));
+        return (iy + pad) * stride + ix + pad;
+    }
+
+    static float Clamp(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+    // Сжимает яркость любого фона в узкий диапазон, сохраняя его цвет: текст читается и над белым окном, и над чёрным.
+    public static float[] Gains(bool light)
+    {
+        var gains = new float[256];
+        for (int i = 0; i < 256; i++)
+        {
+            double v = Math.Max(1, light ? 255 - i : i);
+            gains[i] = (float)((light ? 65 * (1 - Math.Exp(-v / 80)) : 72 * (1 - Math.Exp(-v / 70))) / v);
+        }
+        return gains;
+    }
+
+    public static int Tone(int pixel, Color back, float[] gains, bool light)
+    {
+        int r = pixel >> 16 & 255, g = pixel >> 8 & 255, b = pixel & 255;
+        int luma = r * 77 + g * 150 + b * 29 >> 8, extreme = light ? Math.Min(r, Math.Min(g, b)) : Math.Max(r, Math.Max(g, b));
+        float k = gains[(2 * luma + extreme) / 3];      // самые насыщенные цвета сдерживаем сильнее, иначе на них теряется мелкий текст
+        return light ? Pack(back.R + 5 - (255 - r) * k, back.G + 5 - (255 - g) * k, back.B + 5 - (255 - b) * k)
+                     : Pack(back.R * 0.36f + r * k, back.G * 0.36f + g * k, back.B * 0.36f + b * k);
+    }
+
+    static int Pack(float r, float g, float b)
+    {
+        return (int)Math.Max(0, Math.Min(255, r)) << 16 | (int)Math.Max(0, Math.Min(255, g)) << 8 | (int)Math.Max(0, Math.Min(255, b));
+    }
+
+    public void Render(int[] pixels)
+    {
+        last = pixels;
+        tint = Theme.Back;
+        int rows = pixels.Length / stride, r = Theme.Px(7);
+        var a = new int[pixels.Length];
+        var b = new int[pixels.Length];
+        Blur(pixels, a, stride, rows, r); Blur(a, b, rows, stride, r);     // каждый проход ещё и поворачивает картинку
+        Blur(b, a, stride, rows, r); Blur(a, b, rows, stride, r);
+
+        var gains = Gains(Theme.Light);
+        var result = new int[cover.Length];
+        for (int i = 0; i < result.Length; i++)
+        {
+            int raw = pixels[straight[i]];
+            if (cover[i] == 0) { result[i] = raw; continue; }
+            float clear = edge[i] * 0.55f, shine = rim[i], c = cover[i];
+            int soft = Tone(b[green[i]], tint, gains, Theme.Light);
+            result[i] = Channel(pixels[red[i]] >> 16 & 255, soft >> 16 & 255, raw >> 16 & 255, clear, shine, c) << 16
+                      | Channel(pixels[green[i]] >> 8 & 255, soft >> 8 & 255, raw >> 8 & 255, clear, shine, c) << 8
+                      | Channel(pixels[blue[i]] & 255, soft & 255, raw & 255, clear, shine, c);
+        }
+        var data = Image.LockBits(new Rectangle(Point.Empty, size), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+        Marshal.Copy(result, 0, data.Scan0, result.Length);
+        Image.UnlockBits(data);
+    }
+
+    static int Channel(int sharp, int toned, int raw, float clear, float shine, float cover)
+    {
+        float v = toned + (sharp - toned) * clear;
+        v += (255 - v) * shine;
+        return (int)(raw + (v - raw) * cover);
+    }
+
+    static void Blur(int[] from, int[] to, int width, int height, int r)
+    {
+        int scale = 65536 / (2 * r + 1);
+        for (int y = 0; y < height; y++)
+        {
+            int row = y * width, red = 0, green = 0, blue = 0;
+            for (int x = -r; x <= r; x++)
+            {
+                int p = from[row + Math.Max(0, Math.Min(width - 1, x))];
+                red += p >> 16 & 255; green += p >> 8 & 255; blue += p & 255;
+            }
+            for (int x = 0; x < width; x++)
+            {
+                to[x * height + y] = (red * scale >> 16) << 16 | (green * scale >> 16) << 8 | blue * scale >> 16;
+                int add = from[row + Math.Min(width - 1, x + r + 1)], drop = from[row + Math.Max(0, x - r)];
+                red += (add >> 16 & 255) - (drop >> 16 & 255);
+                green += (add >> 8 & 255) - (drop >> 8 & 255);
+                blue += (add & 255) - (drop & 255);
+            }
+        }
+    }
 }
 
 // Один монитор: значок, название, процент и ползунок.
@@ -381,9 +642,9 @@ class MonitorRow : Control
         frames = new Frames(Step);
         Text = AccessibleName = name;
         Size = new Size(Theme.Px(320), Theme.Px(84));
-        BackColor = Theme.Back;
         Margin = new Padding(0);
-        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable, true);
+        BackColor = Color.Transparent;     // фон рисует окно
     }
 
     public int Value
@@ -499,8 +760,23 @@ class MonitorRow : Control
                     float dx = (float)Math.Cos(i * Math.PI / 4) * r, dy = (float)Math.Sin(i * Math.PI / 4) * r;
                     g.DrawLine(pen, cx + dx * 0.7f, cy + dy * 0.7f, cx + dx * (0.7f + 0.2f * day), cy + dy * (0.7f + 0.2f * day));
                 }
-        Circle(g, Theme.Text, cx, cy, r * (0.45f + 0.4f * night));
-        if (night > 0) Circle(g, Theme.Back, cx + r * (0.45f + 0.5f * day), cy - r * (0.35f + 0.5f * day), r * 0.7f * night);
+        using (var path = Crescent(cx, cy, r * (0.45f + 0.4f * night), cx + r * (0.45f + 0.5f * day), cy - r * (0.35f + 0.5f * day), r * 0.7f * night))
+        using (var brush = new SolidBrush(Theme.Text)) g.FillPath(brush, path);
+    }
+
+    // Круг (x, y, r) без той части, которую закрывает круг (x2, y2, r2).
+    static GraphicsPath Crescent(float x, float y, float r, float x2, float y2, float r2)
+    {
+        var path = new GraphicsPath();
+        double dx = x2 - x, dy = y2 - y, d = Math.Sqrt(dx * dx + dy * dy);
+        if (r2 <= 0 || d >= r + r2 || d <= Math.Abs(r - r2)) { path.AddEllipse(x - r, y - r, 2 * r, 2 * r); return path; }
+        const double degrees = 180 / Math.PI;
+        double to = Math.Atan2(dy, dx) * degrees;
+        double a = Math.Acos((d * d + r * r - r2 * r2) / (2 * d * r)) * degrees, b = Math.Acos((d * d + r2 * r2 - r * r) / (2 * d * r2)) * degrees;
+        path.AddArc(x - r, y - r, 2 * r, 2 * r, (float)(to + a), (float)(360 - 2 * a));
+        path.AddArc(x2 - r2, y2 - r2, 2 * r2, 2 * r2, (float)(to + 180 + b), (float)(-2 * b));
+        path.CloseFigure();
+        return path;
     }
 
     protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Animate(); }
@@ -584,24 +860,27 @@ class MainForm : Form
 {
     readonly Dictionary<string, Dimmer> dimmers = new Dictionary<string, Dimmer>();
     readonly Func<List<Display>> load;
-    readonly TableLayoutPanel rows = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Fill };
+    readonly TableLayoutPanel rows = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Fill, BackColor = Color.Transparent };
     List<Display> displays = new List<Display>();
     readonly Frames frames;
     bool loading, square, open;
     float shown;                           // 0 — скрыто, 1 — открыто
     int hiddenAt;
     Point? moved;                          // куда окно перенесли; null — стоит в углу у трея
+    Glass glass;                           // null — обычный фон
+    readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer { Interval = 40 };   // следит, что под стеклом
     Size? grab;                            // за какую точку его сейчас держат
 
     public MainForm(Func<List<Display>> load)
     {
         this.load = load;
         frames = new Frames(Step);
+        watch.Tick += delegate { RefreshGlass(); };
+        DoubleBuffered = true;
         Opacity = 0;
         AutoScaleMode = AutoScaleMode.None;    // размеры считает Theme.Px
         Font = new Font("Segoe UI", 10);
         Text = "Яркость";
-        BackColor = Theme.Back;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
@@ -622,13 +901,42 @@ class MainForm : Form
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible) return;
-        Theme.Load();
-        BackColor = Theme.Back;
-        foreach (Control c in rows.Controls) c.BackColor = Theme.Back;
-        square = !Theme.RoundCorners(Handle);
+        if (!Visible) { watch.Stop(); return; }
+        ApplyTheme();
         Open();
         Reload();
+    }
+
+    public void ApplyTheme()
+    {
+        Theme.Load();
+        BackColor = Theme.Back;
+        foreach (var label in rows.Controls.OfType<Label>()) label.ForeColor = Theme.Muted;
+
+        // Стекло снимает экран под окном, поэтому само окно в снимок попадать не должно. До Windows 10 2004 так нельзя: остаётся обычный фон.
+        bool on = Theme.Glass && SetWindowDisplayAffinity(Handle, 0x11 /* EXCLUDEFROMCAPTURE */);
+        if (!on) SetWindowDisplayAffinity(Handle, 0);
+        glass = on ? glass ?? new Glass() : null;
+        watch.Enabled = on && Visible;
+        square = !Theme.RoundCorners(Handle, !on) && !on;
+        RefreshGlass();
+        Invalidate(true);
+    }
+
+    void RefreshGlass()
+    {
+        if (glass != null && glass.Capture(Bounds)) Invalidate(true);
+    }
+
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if (glass == null) { base.OnPaintBackground(e); return; }
+        e.Graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+        e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+        e.Graphics.DrawImage(glass.Image, new Rectangle(Point.Empty, glass.Image.Size));
+        e.Graphics.PixelOffsetMode = PixelOffsetMode.Default;
     }
 
     public void Open()
@@ -667,7 +975,7 @@ class MainForm : Form
         if (square) using (var pen = new Pen(Theme.Border)) e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
     }
 
-    protected override void OnResize(EventArgs e) { base.OnResize(e); Invalidate(); }
+    protected override void OnResize(EventArgs e) { base.OnResize(e); RefreshGlass(); Invalidate(); }
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Collapse(); }
 
     protected override bool ProcessDialogKey(Keys key)
@@ -720,7 +1028,10 @@ class MainForm : Form
             at.Y = Math.Max(area.Top, Math.Min(area.Bottom - Height, at.Y));
         }
         if (grab == null) at.Y += (int)Math.Round(Theme.Px(24) * (1 - Ease(shown)));
+        if (Location == at) return;
         Location = at;
+        RefreshGlass();
+        if (glass != null) Update();       // стекло должно успевать за перетаскиванием
     }
 
     // Перечитываем при каждом открытии: монитор могли подключить, а яркость изменить кнопками.
@@ -758,7 +1069,7 @@ class MainForm : Form
         rows.Controls.Add(new Label
         {
             Text = text, AutoSize = true, MaximumSize = new Size(Theme.Px(320), 0),
-            Margin = new Padding(0, Theme.Px(rows.Controls.Count > 0 ? 14 : 4), 0, Theme.Px(8)), ForeColor = Theme.Muted
+            Margin = new Padding(0, Theme.Px(rows.Controls.Count > 0 ? 14 : 4), 0, Theme.Px(8)), ForeColor = Theme.Muted, BackColor = Color.Transparent
         });
     }
 
@@ -802,8 +1113,10 @@ static class Program
 
             var form = new MainForm(Displays.Load);
             Action open = form.Open;
+            var menu = CreateMenu(open, form.ApplyTheme);
+            form.ContextMenuStrip = menu;
             using (var icon = typeof(Program).Assembly.GetManifestResourceStream("Brightness.ico"))
-            using (var tray = new NotifyIcon { Icon = new Icon(icon, SystemInformation.SmallIconSize), Text = "Яркость", ContextMenuStrip = CreateMenu(open), Visible = true })
+            using (var tray = new NotifyIcon { Icon = new Icon(icon, SystemInformation.SmallIconSize), Text = "Яркость", ContextMenuStrip = menu, Visible = true })
             {
                 tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left && !form.JustHidden) open(); };
                 form.Load += delegate
@@ -815,19 +1128,58 @@ static class Program
         }
     }
 
-    public static ContextMenuStrip CreateMenu(Action open)
+    public static ContextMenuStrip CreateMenu(Action open, Action applyTheme)
     {
-        var menu = new ContextMenuStrip { ShowImageMargin = false, Font = new Font("Segoe UI", 10), Renderer = new ToolStripProfessionalRenderer(new MenuColors()) { RoundedEdges = false } };
+        var menu = new ContextMenuStrip { Font = new Font("Segoe UI", 10), Renderer = new MenuRenderer() };
+        Action changed = () => { applyTheme(); open(); };      // сразу показать, что получилось
+
+        var colors = new ToolStripMenuItem("Цвет");
+        colors.DropDown.Font = menu.Font;
+        colors.DropDown.Renderer = menu.Renderer;
+        for (int i = 0; i < Theme.Palettes.Length; i++)
+        {
+            int index = i;
+            colors.DropDownItems.Add(Theme.Palettes[i].Name, null, delegate { Theme.ColorIndex = index; changed(); });
+        }
+        var glass = new ToolStripMenuItem("Жидкое стекло", null, delegate { Theme.Glass = !Theme.Glass; changed(); });
+
         menu.Items.Add("Открыть", null, delegate { open(); });
+        menu.Items.Add(colors);
+        menu.Items.Add(glass);
         menu.Items.Add("Выход", null, delegate { Application.Exit(); });
-        foreach (ToolStripItem item in menu.Items) item.Padding = new Padding(0, Theme.Px(4), 0, Theme.Px(4));
+
+        var items = menu.Items.Cast<ToolStripItem>().Concat(colors.DropDownItems.Cast<ToolStripItem>()).ToList();
+        foreach (var item in items) item.Padding = new Padding(0, Theme.Px(4), 0, Theme.Px(4));
+        menu.ImageScalingSize = colors.DropDown.ImageScalingSize = new Size(Theme.Px(18), Theme.Px(18));
+        colors.DropDown.HandleCreated += delegate { Theme.RoundCorners(colors.DropDown.Handle); };
         menu.Opening += delegate
         {
             Theme.Load();
-            menu.BackColor = Theme.Back;
-            foreach (ToolStripItem item in menu.Items) item.ForeColor = Theme.Text;
+            menu.BackColor = colors.DropDown.BackColor = Theme.Back;
+            foreach (var item in items) item.ForeColor = Theme.Text;
+            glass.Checked = Theme.Glass;
+            for (int i = 0; i < Theme.Palettes.Length; i++)
+            {
+                var item = (ToolStripMenuItem)colors.DropDownItems[i];
+                item.Checked = i == Theme.ColorIndex;
+                if (item.Image != null) item.Image.Dispose();
+                item.Image = Dot(i == 0 ? Theme.SystemAccent : Theme.AccentOf(Theme.Palettes[i]));
+            }
             Theme.RoundCorners(menu.Handle);
         };
         return menu;
+    }
+
+    static Bitmap Dot(Color color)
+    {
+        int size = Theme.Px(18), gap = Theme.Px(4);
+        var image = new Bitmap(size, size);
+        using (var g = Graphics.FromImage(image))
+        using (var brush = new SolidBrush(color))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.FillEllipse(brush, gap, gap, size - 2 * gap - 1, size - 2 * gap - 1);
+        }
+        return image;
     }
 }
