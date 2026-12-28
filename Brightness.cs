@@ -407,6 +407,8 @@ class MonitorRow : Control
     float Left0 { get { return 10 * Theme.Scale; } }             // запас на радиус ручки
     float Right0 { get { return Width - 10 * Theme.Scale; } }
 
+    public static bool OnTrack(int y) { return y >= Theme.Px(30) && y < Theme.Px(62); }   // остальное место строки: за него переносят окно
+
     public static int ValueAt(float x, float left, float right, int minimum)
     {
         int v = (int)Math.Round(minimum + (x - left) / (right - left) * (100 - minimum));
@@ -511,7 +513,7 @@ class MonitorRow : Control
     {
         base.OnMouseDown(e);
         Focus();
-        if (e.Button != MouseButtons.Left || e.Y < Theme.Px(30)) return;
+        if (e.Button != MouseButtons.Left || !OnTrack(e.Y)) return;
         dragging = true;
         pressed = e.Location;
         Animate();
@@ -588,6 +590,8 @@ class MainForm : Form
     bool loading, square, open;
     float shown;                           // 0 — скрыто, 1 — открыто
     int hiddenAt;
+    Point? moved;                          // куда окно перенесли; null — стоит в углу у трея
+    Size? grab;                            // за какую точку его сейчас держат
 
     public MainForm(Func<List<Display>> load)
     {
@@ -606,6 +610,9 @@ class MainForm : Form
         Padding = new Padding(Theme.Px(18), Theme.Px(14), Theme.Px(18), Theme.Px(12));
         StartPosition = FormStartPosition.Manual;
         Controls.Add(rows);
+        DragBy(this);
+        DragBy(rows);
+        rows.ControlAdded += (s, e) => DragBy(e.Control);
         Message("Ищу мониторы…");
     }
 
@@ -636,6 +643,7 @@ class MainForm : Form
     {
         if (!open) return;
         open = false;
+        Drop();
         hiddenAt = Environment.TickCount;
         frames.Run();
     }
@@ -645,7 +653,7 @@ class MainForm : Form
     {
         float step = Theme.Animate ? ms / (open ? 200 : 120) : 1;
         shown = Math.Max(0, Math.Min(1, shown + (open ? step : -step)));
-        MoveToCorner();
+        Place();
         Opacity = Ease(shown);
         if (!open && shown == 0) Hide();
         return open ? shown < 1 : shown > 0;
@@ -675,10 +683,44 @@ class MainForm : Form
         if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Collapse(); }
     }
 
-    void MoveToCorner()
+    void DragBy(Control c)
     {
+        c.MouseDown += (s, e) =>
+        {
+            if (e.Button != MouseButtons.Left || c is MonitorRow && MonitorRow.OnTrack(e.Y)) return;
+            grab = new Size(Cursor.Position.X - Left, Cursor.Position.Y - Top);
+        };
+        c.MouseMove += (s, e) =>
+        {
+            if (grab == null || Cursor.Position - grab.Value == Location) return;
+            moved = Cursor.Position - grab.Value;
+            c.Cursor = Cursors.SizeAll;
+            Place();
+        };
+        c.MouseUp += (s, e) => { c.Cursor = Cursors.Default; Drop(); };
+    }
+
+    void Drop()
+    {
+        if (grab == null) return;
+        grab = null;
+        Place();
+        if (moved != null) moved = Location;
+    }
+
+    void Place()
+    {
+        int margin = Theme.Px(12);
         var area = Screen.PrimaryScreen.WorkingArea;
-        Location = new Point(area.Right - Width - Theme.Px(12), area.Bottom - Height - Theme.Px(12) + (int)Math.Round(Theme.Px(24) * (1 - Ease(shown))));
+        var at = moved ?? new Point(area.Right - Width - margin, area.Bottom - Height - margin);
+        if (moved != null && grab == null)     // отпустили за краем или монитор отключили: вернуть на экран целиком
+        {
+            area = Screen.FromRectangle(new Rectangle(at, Size)).WorkingArea;
+            at.X = Math.Max(area.Left, Math.Min(area.Right - Width, at.X));
+            at.Y = Math.Max(area.Top, Math.Min(area.Bottom - Height, at.Y));
+        }
+        if (grab == null) at.Y += (int)Math.Round(Theme.Px(24) * (1 - Ease(shown)));
+        Location = at;
     }
 
     // Перечитываем при каждом открытии: монитор могли подключить, а яркость изменить кнопками.
@@ -701,7 +743,7 @@ class MainForm : Form
         catch (Exception ex) { Clear(); Message("Не удалось прочитать мониторы: " + ex.Message); }
         rows.Enabled = true;
         loading = false;
-        MoveToCorner();
+        Place();
         var first = rows.Controls.OfType<MonitorRow>().FirstOrDefault();
         if (first != null) first.Select();     // колесо и стрелки работают сразу
     }
