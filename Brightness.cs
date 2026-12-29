@@ -896,7 +896,7 @@ class MainForm : Form
     }
 
     // Щелчок по значку при открытом окне сначала прячет окно (оно теряет фокус), и без этой проверки тут же открыл бы его снова.
-    public bool JustHidden { get { return !open && unchecked(Environment.TickCount - hiddenAt) < 300; } }
+    public bool JustHidden { get { return !open && unchecked((uint)(Environment.TickCount - hiddenAt)) < 300; } }
 
     protected override void OnVisibleChanged(EventArgs e)
     {
@@ -1095,12 +1095,42 @@ class MainForm : Form
     }
 }
 
+// Автозапуск для текущего пользователя. Диспетчер задач хранит своё «отключено» отдельно, поэтому учитываем и его.
+static class Autostart
+{
+    const string run = @"Software\Microsoft\Windows\CurrentVersion\Run", name = "Brightness";
+    const string approved = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    static string Command { get { return "\"" + Application.ExecutablePath + "\" /tray"; } }
+
+    public static bool Enabled
+    {
+        get
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(run))
+            using (var manager = Registry.CurrentUser.OpenSubKey(approved))
+            {
+                var state = manager == null ? null : manager.GetValue(name) as byte[];
+                bool disabled = state != null && state.Length > 0 && (state[0] & 1) != 0;
+                return key != null && Command.Equals(key.GetValue(name) as string, StringComparison.OrdinalIgnoreCase) && !disabled;
+            }
+        }
+        set
+        {
+            using (var key = Registry.CurrentUser.CreateSubKey(run))
+                if (value) key.SetValue(name, Command); else key.DeleteValue(name, false);
+            using (var manager = Registry.CurrentUser.OpenSubKey(approved, true))
+                if (manager != null) manager.DeleteValue(name, false);
+        }
+    }
+}
+
 static class Program
 {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         bool first;
         using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\BrightnessShow", out first))
@@ -1119,11 +1149,10 @@ static class Program
             using (var tray = new NotifyIcon { Icon = new Icon(icon, SystemInformation.SmallIconSize), Text = "Яркость", ContextMenuStrip = menu, Visible = true })
             {
                 tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left && !form.JustHidden) open(); };
-                form.Load += delegate
-                {
-                    ThreadPool.RegisterWaitForSingleObject(show, delegate { form.BeginInvoke(open); }, null, -1, false);
-                };
-                Application.Run(form);
+                var handle = form.Handle;                      // создать окно, не показывая: без этого BeginInvoke не работает
+                ThreadPool.RegisterWaitForSingleObject(show, delegate { form.BeginInvoke(open); }, null, -1, false);
+                if (!args.Contains("/tray")) form.BeginInvoke(open);   // при автозапуске тихо ждём в трее
+                Application.Run();
             }
         }
     }
@@ -1143,9 +1172,12 @@ static class Program
         }
         var glass = new ToolStripMenuItem("Жидкое стекло", null, delegate { Theme.Glass = !Theme.Glass; changed(); });
 
+        var autostart = new ToolStripMenuItem("Запускать с Windows", null, delegate { Autostart.Enabled = !Autostart.Enabled; });
+
         menu.Items.Add("Открыть", null, delegate { open(); });
         menu.Items.Add(colors);
         menu.Items.Add(glass);
+        menu.Items.Add(autostart);
         menu.Items.Add("Выход", null, delegate { Application.Exit(); });
 
         var items = menu.Items.Cast<ToolStripItem>().Concat(colors.DropDownItems.Cast<ToolStripItem>()).ToList();
@@ -1158,6 +1190,7 @@ static class Program
             menu.BackColor = colors.DropDown.BackColor = Theme.Back;
             foreach (var item in items) item.ForeColor = Theme.Text;
             glass.Checked = Theme.Glass;
+            autostart.Checked = Autostart.Enabled;
             for (int i = 0; i < Theme.Palettes.Length; i++)
             {
                 var item = (ToolStripMenuItem)colors.DropDownItems[i];
